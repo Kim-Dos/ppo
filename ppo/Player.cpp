@@ -297,25 +297,30 @@ void Player::FollowerEvent()
 
 		mKeyInput.isPressedW = true;
 		ChangeLowerState(new RunPlayerState);
+		StateId upper = GetUpperStateId();
+		if (upper == StateId::RifleRaise || upper == StateId::RifleFire || upper == StateId::RifleLower)
+			ChangeUpperState(new IdleAttackPlayerState);
 		//ChangeUpperState(new RunPlayerState);
 	}
 
 	else if (mFollowInput == FollowerKeyInput::Attack) {
 		ClearPath();
+		ResetKeyInput();
 
-		SetDestination(GetPosition());
+		XMFLOAT3 position = GetPosition();
+		SetDestination(position);
+		SetFinalDestination(position);
 
-		XMFLOAT3 velocity =	GetVelocity();
+		XMFLOAT3 velocity = GetVelocity();
 		velocity.x = 0.0f;
 		velocity.z = 0.0f;
-
 		SetVelocity(velocity);
 
 		if (GetLowerStateId() !=StateId::Idle) {
 			ChangeLowerState( new IdlePlayerState);
 		}
 
-		if (GetUpperStateId() != StateId::MeleeAttack)
+		if (GetNetworkObjType() != ObjType::Hunter &&  GetUpperStateId() != StateId::MeleeAttack)
 		{
 			SetAttacking(true);
 
@@ -326,6 +331,47 @@ void Player::FollowerEvent()
 	}
 }
 
+bool Player::PlayRifleUpperState(StateId state, float playbackSeconds)
+{
+	if (GetNetworkObjType() != ObjType::Hunter || GetCurrentHP() <= 0) return false;
+
+	const char* clip = nullptr;
+	switch (state)
+	{
+	case StateId::RifleRaise: clip = "RifleRaise"; break;
+	case StateId::RifleFire: clip = "MeleeAttack1"; break;
+	case StateId::RifleLower: clip = "RifleLower"; break;
+	default: return false;
+	}
+
+	SkinnedMesh* mesh = dynamic_cast<SkinnedMesh*>(GetMesh());
+	if (mesh == nullptr) return false;
+
+	const float duration = mesh->GetAnimationDuration(clip);
+	if (!std::isfinite(duration) || duration <= 0.001f) return false;
+
+	float endTime = duration - 0.001f;
+	if (state == StateId::RifleFire)
+		endTime = (std::min)(endTime, 0.40f);
+
+	if (GetUpperStateId() == state)
+	{
+		static_cast<RifleUpperPlayerState*>(mCurrentUpperState)->Restart();
+		return true;
+	}
+
+	float speed = (playbackSeconds > 0.0f) ? endTime / playbackSeconds : 1.0f;
+	ChangeUpperState(new RifleUpperPlayerState(state, clip, endTime, speed));
+	return GetUpperStateId() == state;
+}
+
+void RifleUpperPlayerState::Update(Player& player, const float deltaTime)
+{
+	animationTime = (std::min)(animationTime + deltaTime * mSpeed, mEndTime);
+
+	if (id == StateId::RifleLower && animationTime >= mEndTime)
+		player.ChangeUpperState(new IdleAttackPlayerState);
+}
 
 vector<string> Player::GetAnimationName()
 {
@@ -408,10 +454,16 @@ void Player::TurnTowards(const XMFLOAT3& targetPosition, float deltaTime)
 void Player::SetWeaponMatrix()
 {
 	if (!mWeapon) return;
+
 	mRightHandMatrix = dynamic_cast<SkinnedMesh*>(GetMesh())->GetRightHandMatrix();
-	XMFLOAT4X4 swordMat;
-	XMStoreFloat4x4(&swordMat, XMLoadFloat4x4(&mWeaponOffsetMat) * XMLoadFloat4x4(&mRightHandMatrix) * XMLoadFloat4x4(&GetWorld()));
-	mWeapon->SetWorldMat(swordMat);
+
+	XMMATRIX weaponMatrix = XMLoadFloat4x4(&mWeaponOffsetMat) * XMLoadFloat4x4(&mRightHandMatrix);
+
+	XMFLOAT4X4 playerWorld = GetWorld();
+	XMFLOAT4X4 weaponWorld;
+	XMStoreFloat4x4(&weaponWorld, weaponMatrix * XMLoadFloat4x4(&playerWorld));
+
+	mWeapon->SetWorldMat(weaponWorld);
 }
 
 void Player::SetPath(const std::vector<XMFLOAT3>& path)

@@ -1,26 +1,5 @@
 #include "LightingUtil.hlsl" 
-
-static const int MaxFogUnits = 64;
-
-struct DarknessUnit
-{
-    float4 CenterPosRadius;
-};
-
-cbuffer cbDarkness : register(b1)
-{
-    float4 gDarkColor;
-    float4 gGlowColor;
-    
-    DarknessUnit gUnits[MaxFogUnits];
-
-    int gUnitCount;
-    float3 gPad0;
-
-    float2 gMapSize;
-    float2 gPad1;
-};
-
+#include "TeamVision.hlsl"
 
 // PassCB에서 gInvViewProj만 필요
 cbuffer cbPass : register(b2)
@@ -66,42 +45,14 @@ float4 PS(VertexOut pin) : SV_TARGET
     float depth = gDepthTex.Sample(gsamPointClamp, pin.TexC).r;
 
     if (depth >= 1.0f)
-        return float4(0.0f, 0.0f, 0.0f, gDarkColor.a);
+        return gDarkColor;
 
     float4 posH = float4(pin.NDC.x, pin.NDC.y, depth, 1.0f);
     float4 posW = mul(posH, gInvViewProj);
     posW /= posW.w;
     float3 pixelPos = posW.xyz;
 
-    float darkness = 1.0f;
-
-   [loop]
-    for (int i = 0; i < gUnitCount; ++i)
-    {
-        float3 uPos = gUnits[i].CenterPosRadius.xyz;
-        float rad = gUnits[i].CenterPosRadius.w;
-
-        float blurWidth = rad * 0.2f;
-        float inner = rad - blurWidth;
-        float outer = rad + blurWidth;
-
-        float2 delta = pixelPos.xz - uPos.xz;
-        float distanceSquared = dot(delta, delta);
-
-        if (distanceSquared >= outer * outer)
-            continue;
-
-        if (distanceSquared <= inner * inner)
-        {
-            darkness = 0.0f;
-            break;
-        }
-
-        float dist = sqrt(distanceSquared);
-        float a = smoothstep(inner, outer, dist);
-
-        darkness = min(darkness, a);
-    }
+    float darkness = GetTeamDarkness(pixelPos.xz);
 
     float alpha = gDarkColor.a * darkness;
     return float4(gDarkColor.rgb, alpha);

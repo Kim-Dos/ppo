@@ -12,6 +12,7 @@
 #include "Player.h"
 #include "PhysicsHelper.h"
 #include "Pathfinder.h"
+#include "EffectRenderer.h"
 
 #include "Button.h"
 
@@ -119,6 +120,7 @@ private:
 	void DrawSelectionRect();
 	void DrawPickingCircles();
 	void DrawDarkness();
+	void DrawHud();
 	void DrawDebug();
 	void DrawBoundingBox();
 	void BuildPendingBoundingBox();
@@ -134,6 +136,8 @@ private:
 	void SetStartCamera(const XMFLOAT3& startPos);
 	void CenterMouseCursor();
 	void DragEvent();
+	bool CanPickForMove(GameObject* object) const;
+	void StopMoveIfDestinationBlocked(Player* unit, GameObject* blocker);
 	void FollowerKeyEvent();
 	void AddPicking();
 	void PickingMove();
@@ -241,6 +245,9 @@ private:
 	void SendAttackRequest(NetworkObjID attackerObj, unsigned char targetOwner, NetworkObjID targetObj);
 	void SendAttackMoveRequest(NetworkObjID objNumber, const XMFLOAT3& dest);
 	void OnAttackResult(const SCAttackResult* p);
+	void PlayHunterShotFx(NetworkObjID attackerObj, GameObject* target);
+	void PlayHunterImpactFx(GameObject* target, const XMFLOAT4X4& weaponWorld);
+	void UpdateHunterBurstFx(float now);
 	void OnObjDead(const SCObjDead* p);
 	void UpdateDeadObjects(float deltaTime);
 	void RemoveDeadObject(GameObject* object);
@@ -321,6 +328,18 @@ private:
 	std::vector<PendingDeadObject> mPendingDeadObjects;
 
 	Pathfinder mPathfinder;
+
+	EffectRenderer mEffects;
+	struct HunterBurstFx
+	{
+		NetworkObjID targetObj;
+		float nextShotTime;
+		int shotsLeft = 0;
+		std::deque<NetworkObjID> queuedTargets;
+	};
+
+	std::unordered_map<NetworkObjID, HunterBurstFx> mHunterBurstFx;
+	std::unordered_map<NetworkObjID, NetworkObjID> mPendingHunterImpactTargets;
 
 	// UI °ü¸®¿ë
 	bool mDarknessEnabled = true;
@@ -413,4 +432,5 @@ private:
 	D3D12_INDEX_BUFFER_VIEW  mDarknessIBView;
 
 	D3D12_GPU_DESCRIPTOR_HANDLE mDepthSrvGpuHandle{};
+	D3D12_GPU_DESCRIPTOR_HANDLE mHudMapSrv{};
 };

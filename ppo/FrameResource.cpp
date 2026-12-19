@@ -14,6 +14,7 @@ FrameResource::FrameResource(ID3D12Device* device, UINT passCount, UINT objectCo
     SelectionCB = std::make_unique<UploadBuffer<SelectionConstants>>(device, 1, true);
     PickingCircleCB = std::make_unique<UploadBuffer<PickingCircleConstants>>(device, MaxPickingCircles, true);
     DarknessCB = std::make_unique<UploadBuffer<DarknessConstants>>(device, 1, true);
+    HudQuads = std::make_unique<UploadBuffer<HudQuad>>(device, MaxHudQuads, false);
 }
 
 FrameResource::~FrameResource()

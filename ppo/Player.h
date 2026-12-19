@@ -39,6 +39,9 @@ enum class StateId : UINT
 	Land,
 	MeleeAttack,
 	Death,
+	RifleRaise,
+	RifleFire,
+	RifleLower,
 	Count
 };
 
@@ -91,6 +94,8 @@ public:
 	void SetFollowerKeyInput(FollowerKeyInput x) { mFollowInput = x; }
 	FollowerKeyInput GetFollowerKey() { return mFollowInput; }
 
+	bool PlayRifleUpperState(StateId state, float playbackSeconds = 0.0f);
+
 	Camera* GetCamera() { return mCamera; }
 
 	void ChangeUpperState(PlayerState* nextState);
@@ -118,6 +123,7 @@ public:
 	void TurnTowards(const XMFLOAT3& targetPosition, float deltaTime);
 
 	void SetWeapon(GameObject* weapon) { mWeapon = weapon; }
+	void SetWeaponOffset(const XMMATRIX& offset){ XMStoreFloat4x4(&mWeaponOffsetMat, offset); }
 	void SetWeaponMatrix();
 	GameObject* GetWeapon() { return mWeapon; }
 
@@ -322,7 +328,24 @@ public:
 	virtual vector<string> GetAnimationName() { return vector<string>{"Death"}; }
 };
 
+class RifleUpperPlayerState : public PlayerState
+{
+public:
+	RifleUpperPlayerState(StateId state, const char* clip, float endTime, float speed)
+		: mClip(clip), mEndTime(endTime), mSpeed(speed)
+	{
+		id = state;
+	}
 
+	void Restart() { animationTime = 0.0f; }
+	void Update(Player& player, const float deltaTime) override;
+	vector<string> GetAnimationName() override { return { mClip }; }
+
+private:
+	const char* mClip;
+	float mEndTime;
+	float mSpeed;
+};
 
 class TopPlayer : public Actor {
 

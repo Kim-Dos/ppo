@@ -102,6 +102,12 @@
     <ClInclude Include="Pathfinder.h">
       <Filter>헤더 파일</Filter>
     </ClInclude>
+    <ClInclude Include="EffectDefinitions.h">
+      <Filter>헤더 파일</Filter>
+    </ClInclude>
+    <ClInclude Include="EffectRenderer.h">
+      <Filter>헤더 파일</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="CL_main.cpp">
@@ -179,6 +185,9 @@
     <ClCompile Include="NetworkBridge.h">
       <Filter>Net</Filter>
     </ClCompile>
+    <ClCompile Include="EffectRenderer.cpp">
+      <Filter>소스 파일</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="ppo.rc">
@@ -219,6 +228,15 @@
       <Filter>Shaders</Filter>
     </FxCompile>
     <FxCompile Include="Shaders\Darkness.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Effects.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\TeamVision.hlsl">
+      <Filter>Shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="Shaders\Hud.hlsl">
       <Filter>Shaders</Filter>
     </FxCompile>
   </ItemGroup>

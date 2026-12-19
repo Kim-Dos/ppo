@@ -1,6 +1,12 @@
 ﻿#include "DummyApp.h"
+#include "EffectDefinitions.h"
 
 const int gNumFrameResources = 3;
+
+static constexpr float HunterBurstFxInterval = 0.12f;
+static constexpr float HunterRaiseTime = 0.45f;
+static constexpr float HunterLowerTime = 0.65f;
+static constexpr float HunterAimHoldTime = 1.00f;
 
 DummyApp::DummyApp(HINSTANCE hInstance, NetworkBridge* bridge)
 	: D3DApp(hInstance), mNetworkBridge(bridge)
@@ -52,6 +58,10 @@ bool DummyApp::Initialize()
 
 	BuildFrameResources();
 	BuildPSOs();
+	mEffects.Initialize(md3dDevice.Get(), mCommandList.Get(), mRootSignature.Get(),
+		mBackBufferFormat, mDepthStencilFormat,
+		{ m4xMsaaState ? 4u : 1u, m4xMsaaState ? static_cast<UINT>(m4xMsaaQuality) - 1u : 0u },
+		gNumFrameResources);
 
 
 
@@ -83,6 +93,8 @@ void DummyApp::OnResize()
 
 void DummyApp::Update(const GameTimer& gt)
 {
+	mEffects.Update(gt.DeltaTime());
+
 	ProcessReceivedPackets();
 
 	if (mCommandCenterPlacementActive) {
@@ -98,6 +110,8 @@ void DummyApp::Update(const GameTimer& gt)
 
 	//OnKeyboardInput(gt);
 
+	ResolveAllCollisions();
+
 	//float terrainY = mTerrain.GetHeight(mPlayer->GetPosition().x, mPlayer->GetPosition().z);
 	//DebugPrint("height: %f\n", terrainY);
 	//std::cout << terrainY << std::endl;
@@ -106,22 +120,36 @@ void DummyApp::Update(const GameTimer& gt)
 		if (x->GetObjType() != ObjectsType::CHARACTER) continue;
 		
 		auto K = dynamic_cast<Player*>(x);
+		if (K == nullptr) continue;
 
+		XMFLOAT3 pos = K->GetPosition();
 		float terrainY = mTerrain.GetHeight(x->GetPosition().x, x->GetPosition().z);
+		float gapY = pos.y - terrainY;
 
-		if (x->GetPosition().y < terrainY) {
-			x->SetPosition(x->GetPosition().x, terrainY, x->GetPosition().z);
+		const float groundSnapTolerance = 1.0f;
 
-			if (x->GetObjType() == ObjectsType::CHARACTER) {
-				auto k = dynamic_cast<Player*>(x);
-				k->SetVelocity(XMFLOAT3(k->GetVelocity().x, 0.0f, k->GetVelocity().z));
-				k->SetFalling(false);
-				k->SetFrameDirty();
-			}
+		if (gapY < 0.0f || (!K->IsFalling() && gapY > groundSnapTolerance))
+		{
+			K->SetPosition(pos.x, terrainY, pos.z);
+			K->SetVelocity(XMFLOAT3(K->GetVelocity().x, 0.0f, K->GetVelocity().z));
+			K->SetFalling(false);
 		}
 	}
 
-	ResolveAllCollisions();
+	
+	for (GameObject* unit : mGameObjectLayer[(int)GameObjectLayer::Picking])
+	{
+		if (unit == nullptr || unit->GetObjType() != ObjectsType::CHARACTER) continue;
+
+		XMFLOAT3 pos = unit->GetPosition();
+		float terrainY = mTerrain.GetHeight(pos.x, pos.z);
+		float gapY = pos.y - terrainY;
+
+		if (gapY > 1.0f)
+		{
+			std::cout << "[Ground] gapY = " << gapY << '\n';
+		}
+	}
 
 	if (mFPSmode) {
 		if (mPlayer)
@@ -163,7 +191,10 @@ void DummyApp::Update(const GameTimer& gt)
 
 	// mCurrFrameResource의 자원 갱신
 	AnimateMaterials(gt);
+	UpdateHunterBurstFx(gt.TotalTime());
 	UpdateObjectCBs(gt);
+
+	mPendingHunterImpactTargets.clear();
 	//UpdateSkinnedCBs(gt);
 	UpdateMaterialCBs(gt);
 	UpdateMainPassCB(gt);
@@ -238,6 +269,14 @@ void DummyApp::Draw(const GameTimer& gt)
 	mCommandList->SetPipelineState(mPSOs["sky"].Get());
 	DrawGameObjects(mCommandList.Get(), mRenderLayer[(int)RenderLayer::Sky], false);
 
+	mEffects.Draw(mCommandList.Get(), mCurrFrameResourceIndex, mMainPassCB.ViewProj,
+		mMainCamera->GetPosition3f(), mMainCamera->GetRight3f(), mMainCamera->GetUp3f(),
+		mSrvDescriptorHeap.Get(), skyTexDescriptor,	[this](NetworkObjID objNumber) 
+		{
+			GameObject * object = FindNetworkObject(objNumber);
+			return object != nullptr && ShouldRenderObject(object);
+		});
+
 	DrawPickingCircles();
 
 	if (mDebugMode)
@@ -261,6 +300,7 @@ void DummyApp::Draw(const GameTimer& gt)
 			D3D12_RESOURCE_STATE_DEPTH_WRITE);
 		mCommandList->ResourceBarrier(1, &depthToWrite);
 	}
+	DrawHud();
 	DrawSelectionRect();
 	if (mSpecialKeyinput.isCtrl &&  !mFPSmode) { DrawCursor(); }
 
@@ -478,6 +518,108 @@ void DummyApp::DrawDarkness()
 	cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
 	cmdList->DrawIndexedInstanced(6, 1, 0, 0, 0);
+}
+
+void DummyApp::DrawHud()
+{
+	if (mClientWidth <= 0 || mClientHeight <= 0 || mHudMapSrv.ptr == 0) return;
+
+	const float screenW = static_cast<float>(mClientWidth);
+	const float screenH = static_cast<float>(mClientHeight);
+	const float mapWidth = mTerrain.GetWidth();
+	const float mapLength = mTerrain.GetLength();
+	if (mapWidth <= 0.0f || mapLength <= 0.0f) return;
+
+	auto* buffer = mCurrFrameResource->HudQuads.get();
+	UINT quadCount = 0;
+
+	auto addQuad = [&](float x, float y, float w, float h, const XMFLOAT4& tint)
+		{
+			if (quadCount >= MaxHudQuads || w <= 0.0f || h <= 0.0f) return;
+
+			HudQuad quad;
+			quad.RectNdc = {
+				2.0f * x / screenW - 1.0f, 1.0f - 2.0f * y / screenH,
+				2.0f * (x + w) / screenW - 1.0f, 1.0f - 2.0f * (y + h) / screenH
+			};
+			quad.TintAndTexture = tint;
+			buffer->CopyData(quadCount++, quad);
+		};
+
+	const float mapSize = (std::min)(180.0f, (std::min)(screenW, screenH) * 0.25f);
+	const float mapX = 16.0f;
+	const float mapY = 16.0f;
+
+	addQuad(mapX - 3.0f, mapY - 3.0f, mapSize + 6.0f, mapSize + 6.0f, { 0.06f, 0.08f, 0.10f, 0.0f });
+	float mapMode = mDarknessEnabled ? 2.0f : 1.0f;
+	addQuad(mapX, mapY, mapSize, mapSize, { 0.75f, 0.78f, 0.80f, mapMode });
+
+	const XMMATRIX viewProj = mMainCamera->GetView() * mMainCamera->GetProj();
+	for (const auto& entry : mNetworkObjects)
+	{
+		GameObject* obj = entry.second;
+		if (obj == nullptr || obj->GetCurrentHP() <= 0 || obj->GetMaxHP() <= 0) continue;
+
+		ObjType type = obj->GetNetworkObjType();
+		bool isBase = type == ObjType::Base;
+		if (!isBase && type != ObjType::Knight && type != ObjType::Hunter) continue;
+
+		bool isMine = obj->GetOwnerPlayerNumber() == mMyPlayerNumber;
+		if (!isMine && mDarknessEnabled && !isInTeamVision(obj)) continue;
+
+		// 미니맵: 월드 XZ를 맵 위 좌표로 변환
+		XMFLOAT3 pos = obj->GetPosition();
+		float u = pos.x / mapWidth + 0.5f;
+		float v = 0.5f - pos.z / mapLength;
+
+		if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f)
+		{
+			float dot = isBase ? 7.0f : 4.0f;
+			XMFLOAT4 color = isMine
+				? XMFLOAT4(0.20f, 0.87f, 0.96f, 0.0f)
+				: XMFLOAT4(0.96f, 0.25f, 0.21f, 0.0f);
+			addQuad(mapX + u * (mapSize - dot), mapY + v * (mapSize - dot), dot, dot, color);
+		}
+
+		// 체력바: 월드 바운딩박스 위쪽을 화면 좌표로 변환
+		BoundingBox worldBox;
+		XMFLOAT4X4 world = obj->GetWorld();
+		obj->GetBoundingBox().Transform(worldBox, XMLoadFloat4x4(&world));
+
+		XMVECTOR anchor = XMVectorSet(worldBox.Center.x,
+			worldBox.Center.y - worldBox.Extents.y, worldBox.Center.z, 1.0f);
+		XMVECTOR clip = XMVector4Transform(anchor, viewProj);
+		float w = XMVectorGetW(clip);
+		float z = XMVectorGetZ(clip);
+		if (w <= 0.0f || z < 0.0f || z > w) continue;
+
+		float ndcX = XMVectorGetX(clip) / w;
+		float ndcY = XMVectorGetY(clip) / w;
+		if (std::abs(ndcX) > 1.0f || std::abs(ndcY) > 1.0f) continue;
+
+		float barW = isBase ? 68.0f : 42.0f;
+		float x = (ndcX * 0.5f + 0.5f) * screenW - barW * 0.5f;
+		float y = (0.5f - ndcY * 0.5f) * screenH + 6.0f;
+
+		if (x < mapX + mapSize + 3.0f && x + barW > mapX - 3.0f &&
+			y < mapY + mapSize + 3.0f && y + 7.0f > mapY - 3.0f) continue;
+
+		float hp = std::clamp(static_cast<float>(obj->GetCurrentHP()) / obj->GetMaxHP(), 0.0f, 1.0f);
+		XMFLOAT4 fill = { 0.20f, 0.82f, 0.27f, 0.0f };
+		if (hp < 0.30f) fill = { 0.96f, 0.24f, 0.21f, 0.0f };
+		else if (hp < 0.60f) fill = { 0.96f, 0.73f, 0.19f, 0.0f };
+
+		addQuad(x, y, barW, 7.0f, { 0.08f, 0.09f, 0.11f, 0.0f });
+		addQuad(x + 1.0f, y + 1.0f, (barW - 2.0f) * hp, 5.0f, fill);
+	}
+
+	auto cmdList = mCommandList.Get();
+	cmdList->SetPipelineState(mPSOs["hud"].Get());
+	cmdList->SetGraphicsRootConstantBufferView(1, mCurrFrameResource->DarknessCB->Resource()->GetGPUVirtualAddress());
+	cmdList->SetGraphicsRootShaderResourceView(3, buffer->Resource()->GetGPUVirtualAddress());
+	cmdList->SetGraphicsRootDescriptorTable(4, mHudMapSrv);
+	cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	cmdList->DrawInstanced(6, quadCount, 0, 0);
 }
 
 RECT DummyApp::GetDragRect() const
@@ -879,7 +1021,7 @@ void DummyApp::DragEvent()
 
 	for (const auto& obj : mGameObjectLayer[(int)GameObjectLayer::Object])
 	{
-		if (GetNetworkObjNumber(obj) ==  INVALID_NETWORK_OBJ_ID) continue;  // 네트워크 오브젝트가 아닌 경우 건너뜀
+		if (!CanPickForMove(obj)) continue;
 
 		// 예시: 바운딩 박스 center를 화면 좌표로 투영
 		XMFLOAT3 center = obj->GetBoundingBox().Center;
@@ -916,6 +1058,83 @@ void DummyApp::DragEvent()
 #endif
 }
 
+bool DummyApp::CanPickForMove(GameObject* object) const
+{
+	if (object == nullptr)
+		return false;
+
+	if (object->isDead())
+		return false;
+
+	if (object->GetObjType() != ObjectsType::CHARACTER)
+		return false;
+
+	if (object->GetOwnerPlayerNumber() != mMyPlayerNumber)
+		return false;
+
+	if (dynamic_cast<Player*>(object) == nullptr)
+		return false;
+
+	if (GetNetworkObjNumber(object) == INVALID_NETWORK_OBJ_ID)
+		return false;
+
+	return true;
+}
+
+void DummyApp::StopMoveIfDestinationBlocked(Player* unit, GameObject* blocker)
+{
+	if (unit == nullptr || blocker == nullptr) return;
+
+	if (unit->GetOwnerPlayerNumber() != mMyPlayerNumber) return;
+
+	if (unit->GetFollowerKey() != FollowerKeyInput::Move) return;
+
+	BoundingBox unitBox = unit->GetBoundingBox();
+
+	BoundingBox blockerBox = blocker->GetBoundingBox();
+
+	float unitRadius = max(unitBox.Extents.x, unitBox.Extents.z);
+
+	float blockerRadius = max(blockerBox.Extents.x, blockerBox.Extents.z);
+
+	float blockedDistance = unitRadius + blockerRadius + 15.0f;
+
+	XMFLOAT3 finalDestination = unit->GetFinalDestination();
+
+	XMFLOAT3 blockerPosition = blocker->GetPosition();
+
+	float dx = finalDestination.x - blockerPosition.x;
+
+	float dz = finalDestination.z - blockerPosition.z;
+
+	if (dx * dx + dz * dz > blockedDistance * blockedDistance) return;
+
+	NetworkObjID objNumber = GetNetworkObjNumber(unit);
+
+	XMFLOAT3 currentPosition = unit->GetPosition();
+
+	unit->ClearPath();
+	unit->SetDestination(currentPosition);
+	unit->SetFinalDestination(currentPosition);
+
+	XMFLOAT3 velocity = unit->GetVelocity();
+
+	velocity.x = 0.0f;
+	velocity.z = 0.0f;
+
+	unit->SetVelocity(velocity);
+	unit->ResetKeyInput();
+	unit->SetFollowerKeyInput(FollowerKeyInput::None);
+
+	if (unit->GetLowerStateId() != StateId::Idle)
+		unit->ChangeLowerState(new IdlePlayerState);
+
+	mPendingNetworkPaths.erase(objNumber);
+
+	if (objNumber != INVALID_NETWORK_OBJ_ID)
+		SendStopRequest(objNumber);
+}
+
 void DummyApp::AddPicking()
 {
 	//std::cout << "AddPicking" << std::endl;
@@ -946,8 +1165,7 @@ void DummyApp::AddPicking()
 
 	for (const auto& obj : mGameObjectLayer[(int)GameObjectLayer::Object])
 	{
-		if (GetNetworkObjNumber(obj) == INVALID_NETWORK_OBJ_ID) continue;  // 네트워크 오브젝트가 아닌 경우 건너뜀
-
+		if (!CanPickForMove(obj)) continue;
 
 		XMFLOAT4X4 world = obj->GetWorld();
 
@@ -972,24 +1190,31 @@ void DummyApp::AddPicking()
 
 void DummyApp::PickingMove()
 {
-	if (!mPicking)
-		return;
+	auto& selectedObjects = mGameObjectLayer[(int)GameObjectLayer::Picking];
+
+	selectedObjects.erase(std::remove_if(selectedObjects.begin(), selectedObjects.end(), 
+		[this](GameObject* object) { return !CanPickForMove(object); }), selectedObjects.end());
+
+	mPicking = !selectedObjects.empty();
+
+	if (!mPicking) return;
 
 	int enemyOwner = 0;
+	NetworkObjID enemyObj = INVALID_NETWORK_OBJ_ID;
 
-	NetworkObjID enemyObj =	INVALID_NETWORK_OBJ_ID;
-
-	if (PickEnemyUnit(mLastMousePos.x, mLastMousePos.y, enemyOwner, enemyObj)) {
-		for (auto& object : mGameObjectLayer[(int)GameObjectLayer::Picking]) {
+	if (PickEnemyUnit(mLastMousePos.x, mLastMousePos.y, enemyOwner, enemyObj))
+	{
+		for (GameObject* object : selectedObjects)
+		{
 			Player* unit = dynamic_cast<Player*>(object);
 
 			if (unit == nullptr) continue;
 
-			if (unit->GetNetworkObjType() != ObjType::Knight)continue;
+			if (!CanUnitAttack(unit->GetNetworkObjType())) continue;
 
 			NetworkObjID myObj = GetNetworkObjNumber(unit);
 
-			if (myObj == INVALID_NETWORK_OBJ_ID)continue;
+			if (myObj == INVALID_NETWORK_OBJ_ID) continue;
 
 			SendAttackRequest(myObj, static_cast<unsigned char>(enemyOwner), enemyObj);
 		}
@@ -998,41 +1223,76 @@ void DummyApp::PickingMove()
 
 	XMFLOAT3 pickedTerrainPoint;
 
-	if (!PickTerrainPoint(mLastMousePos.x, mLastMousePos.y, pickedTerrainPoint)) return;
+	if (!PickTerrainPoint(mLastMousePos.x, mLastMousePos.y, pickedTerrainPoint)) return; 
 
 	if (!ClampToWalkable(pickedTerrainPoint)) return;
 
-	std::vector<NetworkObjID> netObjNumbers;
-	XMFLOAT3 netDest = pickedTerrainPoint;
-
-	for (auto& object :	mGameObjectLayer[(int)GameObjectLayer::Picking])
+	struct MoveUnit
 	{
-		if (object->GetObjType() != ObjectsType::CHARACTER)
-			continue;
+		Player* player;
+		NetworkObjID objNumber;
+	};
 
+	std::vector<MoveUnit> moveUnits;
+	moveUnits.reserve(selectedObjects.size());
+
+	float maxUnitRadius = 0.0f;
+
+	for (GameObject* object : selectedObjects)
+	{
 		Player* player = dynamic_cast<Player*>(object);
 
-		if (!player)
-			continue;
+		if (player == nullptr) continue;
 
-		NetworkObjID netNum = GetNetworkObjNumber(object);
+		NetworkObjID objNumber = GetNetworkObjNumber(player);
 
-		if (netNum == INVALID_NETWORK_OBJ_ID)
-			continue;
+		if (objNumber == INVALID_NETWORK_OBJ_ID) continue;
 
-		netObjNumbers.push_back(netNum);
+		BoundingBox box = player->GetBoundingBox();
+
+		float radius = max(box.Extents.x, box.Extents.z);
+
+		maxUnitRadius = max(maxUnitRadius, radius);
+
+		moveUnits.push_back({ player, objNumber	});
 	}
 
-	if (netObjNumbers.empty())
+	if (moveUnits.empty()) return;
+
+	if (moveUnits.size() == 1)
+	{
+		SendMoveRequest(moveUnits[0].objNumber, pickedTerrainPoint);
 		return;
-
-	if (netObjNumbers.size() == 1)
-	{
-		SendMoveRequest(netObjNumbers[0], netDest);
 	}
-	else
+
+	int columns = static_cast<int>(std::ceil(std::sqrt(static_cast<float>(moveUnits.size()))));
+
+	int rows = static_cast<int>(std::ceil(static_cast<float>(moveUnits.size()) / static_cast<float>(columns)));
+
+	float formationSpacing = max(100.0f, maxUnitRadius * 2.0f + 20.0f);
+
+	for (size_t i = 0; i < moveUnits.size(); ++i)
 	{
-		SendMultiMoveRequest(netObjNumbers, netDest);
+		int row = static_cast<int>(i) / columns;
+
+		int column = static_cast<int>(i) % columns;
+
+		float offsetX = (column - (columns - 1) * 0.5f) * formationSpacing;
+
+		float offsetZ = (row - (rows - 1) * 0.5f) * formationSpacing;
+
+		XMFLOAT3 unitDestination =
+		{
+			pickedTerrainPoint.x + offsetX,
+			0.0f,
+			pickedTerrainPoint.z + offsetZ
+		};
+
+		if (!ClampToWalkable(unitDestination)) continue;
+
+		unitDestination.y = mTerrain.GetHeight(unitDestination.x, unitDestination.z);
+
+		SendMoveRequest(moveUnits[i].objNumber, unitDestination);
 	}
 }
 
@@ -1159,13 +1419,13 @@ void DummyApp::PickingAttackMove()
 	if (enemy != nullptr)
 	{
 		for (GameObject* object	: mGameObjectLayer[(int)GameObjectLayer::Picking]) {
-			Player* knight = dynamic_cast<Player*>(object);
+			Player* unit = dynamic_cast<Player*>(object);
 
-			if (knight == nullptr) continue;
+			if (unit == nullptr) continue;
 
-			if (knight->GetNetworkObjType() != ObjType::Knight) continue;
+			if(!CanUnitAttack(unit->GetNetworkObjType())) continue;
 
-			NetworkObjID attackerObj = GetNetworkObjNumber(knight);
+			NetworkObjID attackerObj = GetNetworkObjNumber(unit);
 
 			if (attackerObj == INVALID_NETWORK_OBJ_ID) continue;
 
@@ -1182,13 +1442,13 @@ void DummyApp::PickingAttackMove()
 	if (!ClampToWalkable(destination)) return;
 
 	for (GameObject* object : mGameObjectLayer[(int)GameObjectLayer::Picking]) {
-		Player* knight = dynamic_cast<Player*>(object);
+		Player* unit = dynamic_cast<Player*>(object);
 
-		if (knight == nullptr) continue;
+		if (unit == nullptr) continue;
 
-		if (knight->GetNetworkObjType() != ObjType::Knight) continue; 
+		if (!CanUnitAttack(unit->GetNetworkObjType())) continue;
 
-		NetworkObjID attackerObj = GetNetworkObjNumber(knight);
+		NetworkObjID attackerObj = GetNetworkObjNumber(unit);
 
 		if (attackerObj == INVALID_NETWORK_OBJ_ID) continue;
 
@@ -1501,16 +1761,15 @@ void DummyApp::UpdateDarknessCB(const GameTimer& gt)
 
 	dc.MapSize = XMFLOAT2(mTerrain.GetWidth(), mTerrain.GetLength());
 
-	// 어두운 색, 가장자리 발광 색은 네가 쓰던 값으로
-	dc.DarkColor = DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, 0.85f);
+	//DarkColor = 암흑시야의 색깔 정의
+	//dc.DarkColor = DirectX::XMFLOAT4(0.70f, 0.77f, 0.80f, 0.50f); // 안개같은 흰색
+	dc.DarkColor = DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, 0.85f); // 어두운색
+	
 	dc.GlowColor = DirectX::XMFLOAT4(1.2f, 1.1f, 0.9f, 0.4f);
-
-	// 월드 기준 시야 반경 (맵 스케일에 맞춰 값 조정)
-	//const float visionRadiusWorld = 800.0f;
 
 	int count = 0;
 
-	// 네가 실제로 관리하는 유닛 리스트에 맞게 변경
+	
 	for (GameObject* obj : mTeamObjects)
 	{
 		if (count >= MaxFogUnits)
@@ -1745,7 +2004,10 @@ void DummyApp::UpdateObjectCBs(const GameTimer& gt)
 
 				UINT animationPhase = static_cast<UINT>(player->GetSkinnedCBIndex());
 
-				if ((animationFrame + animationPhase) % updateInterval == 0) UpdateSkinnedCB(gt, player);
+				bool forceWeaponPose = mEffects.IsAttachedActive(EffectId::RifleMuzzle, player->GetNetworkObjNumber());
+				
+				if (forceWeaponPose || (animationFrame + animationPhase) % updateInterval == 0)
+					 UpdateSkinnedCB(gt, player);
 			}
 		}
 
@@ -1791,6 +2053,21 @@ void DummyApp::UpdateSkinnedCB(const GameTimer& gt, GameObject* skinnobj)
 
 	// 가지고있는 무기의 matrix 업데이트
 	mPlayer->SetWeaponMatrix();
+
+	if (mPlayer->GetNetworkObjType() == ObjType::Hunter && mPlayer->GetWeapon() != nullptr)
+	{
+		NetworkObjID attackerObj = mPlayer->GetNetworkObjNumber();
+		XMFLOAT4X4 weaponWorld = mPlayer->GetWeapon()->GetWorld();
+		mEffects.UpdateAttachment(EffectId::RifleMuzzle, attackerObj, weaponWorld);
+
+		auto pending = mPendingHunterImpactTargets.find(attackerObj);
+		if (pending != mPendingHunterImpactTargets.end())
+		{
+			PlayHunterImpactFx(FindNetworkObject(pending->second), weaponWorld);
+			mPendingHunterImpactTargets.erase(pending);
+		}
+	}
+
 	int numBones = boneTransforms.size();
 	for (int i = 0; i < numBones; i++)
 	{
@@ -1929,7 +2206,7 @@ void DummyApp::LoadTextures()
 		"tileDiffuseMap",
 		"terrainDiffuseMap",
 		"crystalDiffuse",
-		"bowDiffuse",
+		"rifleDiffuse",
 		"hunterDiffuse",
 		"commandcenterDiffuse",
 		"cursor"
@@ -1945,7 +2222,7 @@ void DummyApp::LoadTextures()
 		L"Textures/tile.dds",
 		L"Textures/Environment/Python.dds",
 		L"Textures/Environment/crystal.dds",
-		L"Textures/Weapon/Bow/BowDiffuse.dds",
+		L"Textures/Weapon/Rifle/Rifle.dds",
 		L"Textures/Character/Archer_diffuse.dds",
 		L"Textures/Building/CommandCenter_diffuse.dds",
 		L"Textures/cursor.dds"
@@ -2076,7 +2353,7 @@ void DummyApp::BuildDescriptorHeaps()
 	//auto test = mTextures["test"]->Resource;
 	auto skyTex = mTextures["skyCubeMap"]->Resource;
 
-	auto bowTex = mTextures["bowDiffuse"]->Resource;
+	auto rifleTex = mTextures["rifleDiffuse"]->Resource;
 
 	auto CommandCenterTex = mTextures["commandcenterDiffuse"]->Resource;
 
@@ -2144,6 +2421,9 @@ void DummyApp::BuildDescriptorHeaps()
 	srvDesc.Texture2D.MipLevels = terrainTex->GetDesc().MipLevels;
 	md3dDevice->CreateShaderResourceView(terrainTex.Get(), &srvDesc, hDescriptor);
 
+	mHudMapSrv = mSrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart();
+	mHudMapSrv.ptr += hDescriptor.ptr - mSrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+
 	////// 다음 서술자로 넘어간다.
 	hDescriptor.Offset(1, mCbvSrvDescriptorSize);
 
@@ -2154,9 +2434,9 @@ void DummyApp::BuildDescriptorHeaps()
 	////// 다음 서술자로 넘어간다.
 	hDescriptor.Offset(1, mCbvSrvDescriptorSize);
 
-	srvDesc.Format = bowTex->GetDesc().Format;
-	srvDesc.Texture2D.MipLevels = bowTex->GetDesc().MipLevels;
-	md3dDevice->CreateShaderResourceView(bowTex.Get(), &srvDesc, hDescriptor);
+	srvDesc.Format = rifleTex->GetDesc().Format;
+	srvDesc.Texture2D.MipLevels = rifleTex->GetDesc().MipLevels;
+	md3dDevice->CreateShaderResourceView(rifleTex.Get(), &srvDesc, hDescriptor);
 
 	//// 다음 서술자로 넘어간다.
 	hDescriptor.Offset(1, mCbvSrvDescriptorSize);
@@ -2249,6 +2529,9 @@ void DummyApp::BuildShadersAndInputLayout()
 
 	mShaders["UIVS"] = d3dUtil::CompileShader(L"Shaders/UIShader.hlsl", nullptr, "VS", "vs_5_1");
 	mShaders["UIPS"] = d3dUtil::CompileShader(L"Shaders/UIShader.hlsl", nullptr, "PS", "ps_5_1");
+
+	mShaders["hudVS"] = d3dUtil::CompileShader(L"Shaders/Hud.hlsl", nullptr, "VS", "vs_5_1");
+	mShaders["hudPS"] = d3dUtil::CompileShader(L"Shaders/Hud.hlsl", nullptr, "PS", "ps_5_1");
 
 	mShaders["selectionVS"] = d3dUtil::CompileShader(L"Shaders/SelectionRect.hlsl", nullptr, "VS", "vs_5_1");
 	mShaders["selectionPS"] = d3dUtil::CompileShader(L"Shaders/SelectionRect.hlsl", nullptr, "PS", "ps_5_1");
@@ -2418,7 +2701,7 @@ void DummyApp::BuildShapeGeometry()
 
 void DummyApp::LoadSkinnedMesh()
 {
-	//Attacker
+	//Knight
 	{
 		auto mSkinnedMesh = new SkinnedMesh;
 
@@ -2492,24 +2775,32 @@ void DummyApp::LoadSkinnedMesh()
 		mMeshes[mSkinnedMesh->mName] = mSkinnedMesh;
 	}
 
+	// Hunter
 	{
 		auto mSkinnedMesh = new SkinnedMesh;
 
 		mSkinnedMesh->SetOffsetMatrix(XMFLOAT3(0.0f, 1.0f, 0.0f), 180.f);
-		mSkinnedMesh->LoadMesh("Models/Character/Archer.fbx");
-		mSkinnedMesh->LoadAnimation("Models/Character/Animations/Idle.fbx", "Idle");
+		mSkinnedMesh->LoadMesh("Models/Character/Vanguard.fbx");
+
+		const std::string gunnerPath = "Models/Character/Animations/Gunner/";
+
+		mSkinnedMesh->LoadAnimation(gunnerPath + "Rifle Idle_MagGrip.fbx", "Idle");
+		mSkinnedMesh->LoadAnimation(gunnerPath + "Rifle Run_MagGrip.fbx", "RunForward");
+		mSkinnedMesh->LoadAnimation(gunnerPath + "Backwards Rifle Walk_MagGrip.fbx", "WalkBack");
+		mSkinnedMesh->LoadAnimation(gunnerPath + "Firing Rifle_MagGrip.fbx", "MeleeAttack1");
+		mSkinnedMesh->LoadAnimation(gunnerPath + "Walking To Dying.fbx", "Death");
+
+		mSkinnedMesh->LoadAnimation(gunnerPath + "Rifle Down To Aim.fbx", "RifleRaise");
+		mSkinnedMesh->LoadAnimation(gunnerPath + "Rifle Aim To Down.fbx", "RifleLower");
+
 		mSkinnedMesh->LoadAnimation("Models/Character/Animations/WalkForward.fbx", "WalkForward");
-		mSkinnedMesh->LoadAnimation("Models/Character/Animations/WalkBack.fbx", "WalkBack");
 		mSkinnedMesh->LoadAnimation("Models/Character/Animations/StrafeRight1.fbx", "WalkRight1");
 		mSkinnedMesh->LoadAnimation("Models/Character/Animations/StrafeRight2.fbx", "WalkRight2");
 		mSkinnedMesh->LoadAnimation("Models/Character/Animations/StrafeLeft1.fbx", "WalkLeft1");
 		mSkinnedMesh->LoadAnimation("Models/Character/Animations/StrafeLeft2.fbx", "WalkLeft2");
-		mSkinnedMesh->LoadAnimation("Models/Character/Animations/RunForward.fbx", "RunForward");
 		mSkinnedMesh->LoadAnimation("Models/Character/Animations/Jump.fbx", "Jump");
 		mSkinnedMesh->LoadAnimation("Models/Character/Animations/Falling.fbx", "Falling");
 		mSkinnedMesh->LoadAnimation("Models/Character/Animations/Landing.fbx", "Landing");
-		mSkinnedMesh->LoadAnimation("Models/Character/Animations/MeleeAttack1.fbx", "MeleeAttack1");
-		mSkinnedMesh->LoadAnimation("Models/Character/Animations/MeleeAttack2.fbx", "MeleeAttack2");
 
 		UINT vcount = 0;
 		UINT tcount = 0;
@@ -2680,57 +2971,55 @@ void DummyApp::LoadMeshes()
 
 	//Bow Mesh
 	{
-		Mesh* bowMesh = new Mesh;
+		Mesh* rifleMesh = new Mesh;
 
-		bowMesh->SetOffsetMatrix(XMFLOAT3(0.0f, 1.0f, 0.0f), 90.f);
-		bowMesh->LoadMesh("Models/Weapon/WoodenBow.fbx");
+		rifleMesh->LoadMesh("Models/Weapon/Rifle.fbx");
 
-		UINT vcount = 0;
-		UINT tcount = 0;
 		std::vector<Vertex> vertices;
 		std::vector<UINT> indices;
-		UINT index;
-		UINT dindex = 0;
 
-		XMMATRIX offsetMat = XMMatrixScaling(100.0f, 100.0f, 100.0f);
+		XMMATRIX offsetMat = XMMatrixRotationZ(XMConvertToRadians(180.0f)) * XMMatrixRotationY(XMConvertToRadians(180.0f));
 
-		UINT numVertices = bowMesh->mPositions.size();
-		for (int j = 0; j < numVertices; j++)
+		UINT numVertices = static_cast<UINT>(rifleMesh->mPositions.size());
+
+		for (UINT j = 0; j < numVertices; ++j)
 		{
 			Vertex vertex;
-			vertex.Pos.x = bowMesh->mPositions[j].x;
-			vertex.Pos.y = bowMesh->mPositions[j].y;
-			vertex.Pos.z = bowMesh->mPositions[j].z;
+
+			vertex.Pos = rifleMesh->mPositions[j];
+
 			XMStoreFloat3(&vertex.Pos, XMVector3Transform(XMLoadFloat3(&vertex.Pos), offsetMat));
 
-			vertex.Normal.x = bowMesh->mNormals[j].x;
-			vertex.Normal.y = bowMesh->mNormals[j].y;
-			vertex.Normal.z = bowMesh->mNormals[j].z;
-			XMStoreFloat3(&vertex.Normal, XMVector3TransformNormal(XMLoadFloat3(&vertex.Normal), offsetMat));
+			vertex.Normal = rifleMesh->mNormals[j];
 
-			vertex.TexC.x = bowMesh->mTexCoords[j].x;
-			vertex.TexC.y = bowMesh->mTexCoords[j].y;
+			XMVECTOR normal = XMVector3TransformNormal(XMLoadFloat3(&vertex.Normal), offsetMat);
+
+			XMStoreFloat3(&vertex.Normal, XMVector3Normalize(normal));
+
+			vertex.TexC = rifleMesh->mTexCoords[j];
 
 			vertices.push_back(vertex);
 		}
 
-		UINT numIndices = bowMesh->mIndices.size();
-		for (UINT i = 0; i < numIndices; i++)
+		for (const auto& submesh : rifleMesh->mSubmeshes)
 		{
-			indices.push_back(bowMesh->mIndices[i]);
+			for (UINT i = 0; i < submesh.numIndices; ++i)
+			{
+				UINT index = rifleMesh->mIndices[submesh.baseIndex + i] + submesh.baseVertex;
+
+				indices.push_back(index);
+			}
 		}
 
+		rifleMesh->mName = "Rifle";
 
-		//
-		// Pack the indices of all the meshes into one index buffer.
-		bowMesh->mName = "Bow";
+		rifleMesh->CreateBlob(vertices, indices);
+		rifleMesh->UploadBuffer(md3dDevice.Get(), mCommandList.Get(), vertices, indices);
 
-		bowMesh->CreateBlob(vertices, indices);
-		bowMesh->UploadBuffer(md3dDevice.Get(), mCommandList.Get(), vertices, indices);
+		rifleMesh->mSubmeshes.clear();
+		rifleMesh->AddSubmesh("rifle", static_cast<UINT>(indices.size()));
 
-		bowMesh->mSubmeshes[0].name = "bow";
-
-		mMeshes[bowMesh->mName] = bowMesh;
+		mMeshes[rifleMesh->mName] = rifleMesh;
 	}
 
 	//Load CommandCenter Mesh
@@ -2906,6 +3195,7 @@ void DummyApp::BuildPSOs()
 	// 깊이 판정 통과를 위해 깊이비교를 LESS_EQUAL로 설정한다.
 	// LESS가 아닌 이유: 만약 깊이 버퍼를 1로 지우는 경우 z = 1에서 정규화된 깊이값이 깊이 판정에 실패한다.
 	skyPsoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+	skyPsoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
 	skyPsoDesc.pRootSignature = mRootSignature.Get();
 	skyPsoDesc.VS = {
 		reinterpret_cast<BYTE*>(mShaders["skyVS"]->GetBufferPointer()), mShaders["skyVS"]->GetBufferSize() };
@@ -2975,6 +3265,16 @@ void DummyApp::BuildPSOs()
 	uiPsoDesc.SampleDesc.Quality = m4xMsaaState ? (m4xMsaaQuality - 1) : 0;
 
 	ThrowIfFailed(md3dDevice->CreateGraphicsPipelineState(&uiPsoDesc, IID_PPV_ARGS(&mPSOs["ui"])));
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC hudPsoDesc = uiPsoDesc;
+	hudPsoDesc.InputLayout = { nullptr, 0 };
+	hudPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	hudPsoDesc.DSVFormat = mDepthStencilFormat;
+	hudPsoDesc.VS = { mShaders["hudVS"]->GetBufferPointer(), mShaders["hudVS"]->GetBufferSize() };
+	hudPsoDesc.PS = { mShaders["hudPS"]->GetBufferPointer(), mShaders["hudPS"]->GetBufferSize() };
+
+	ThrowIfFailed(md3dDevice->CreateGraphicsPipelineState(&hudPsoDesc, IID_PPV_ARGS(&mPSOs["hud"])));
+
 
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC selPsoDesc = {};
 	selPsoDesc.InputLayout = { mSelectionInputLayout.data(),
@@ -3154,15 +3454,15 @@ void DummyApp::BuildMaterials()
 
 	mMaterials["crystal"] = std::move(crystal);
 
-	auto bow = std::make_unique<Material>();
-	bow->Name = "bow";
-	bow->MatCBIndex = matCBIndex++;
-	bow->DiffuseSrvHeapIndex = SRVIndex++;
-	bow->DiffuseAlbedo = XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f);
-	bow->FresnelR0 = XMFLOAT3(0.02f, 0.02f, 0.02f);
-	bow->Roughness = 0.1f;
+	auto rifle = std::make_unique<Material>();
+	rifle->Name = "rifle";
+	rifle->MatCBIndex = matCBIndex++;
+	rifle->DiffuseSrvHeapIndex = SRVIndex++;
+	rifle->DiffuseAlbedo = XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f);
+	rifle->FresnelR0 = XMFLOAT3(0.04f, 0.04f, 0.04f);
+	rifle->Roughness = 0.1f;
 
-	mMaterials["bow"] = std::move(bow);
+	mMaterials["rifle"] = std::move(rifle);
 
 	auto hunter = std::make_unique<Material>();
 	hunter->Name = "hunterDiffuse";
@@ -3684,6 +3984,12 @@ void DummyApp::ResolveAllCollisions()
 					}
 				}
 				objB->SetFrameDirty();
+
+				if (movingA && !movingB)
+					StopMoveIfDestinationBlocked(dynamic_cast<Player*>(objA), objB);
+
+				if (movingB && !movingA)
+					StopMoveIfDestinationBlocked(dynamic_cast<Player*>(objB), objA);
 			}
 		}
 	}
@@ -4016,23 +4322,135 @@ void DummyApp::OnAttackResult(const SCAttackResult* p)
 
 	GameObject* target = FindNetworkObject(p->targetObj);
 
-	Player* knight = dynamic_cast<Player*>(attacker);
+	Player* unit = dynamic_cast<Player*>(attacker);
 
-	if (knight != nullptr && knight->GetNetworkObjType() == ObjType::Knight)
+	if (unit != nullptr && CanUnitAttack(unit->GetNetworkObjType()))
 	{
-		if (target != nullptr)
+		if (target != nullptr && unit->GetNetworkObjType() == ObjType::Knight)
 		{
-			knight->FaceTarget(target->GetPosition());
+			unit->FaceTarget(target->GetPosition());
 		}
 
-		knight->SetFollowerKeyInput(FollowerKeyInput::Attack);
+		unit->SetFollowerKeyInput(FollowerKeyInput::Attack);
 
-		knight->FollowerEvent();
+		unit->FollowerEvent();
+
+		if (unit->GetNetworkObjType() == ObjType::Hunter)
+		{
+			HunterBurstFx& burst = mHunterBurstFx[p->attackerObj];
+			if (burst.shotsLeft > 0)
+			{
+				burst.queuedTargets.push_back(p->targetObj);
+			}
+			else
+			{
+				if (target != nullptr)
+					unit->FaceTarget(target->GetPosition());
+
+				bool raise = unit->GetUpperStateId() != StateId::RifleFire &&
+					unit->PlayRifleUpperState(StateId::RifleRaise, HunterRaiseTime);
+
+				burst.targetObj = p->targetObj;
+				burst.nextShotTime = mTimer.TotalTime() + (raise ? HunterRaiseTime : 0.0f);
+				burst.shotsLeft = 3;
+			}
+		}
 	}
 
 	if (target != nullptr)
 	{
 		target->SetCurrentHP(p->targetHpRemaining);
+	}
+}
+
+void DummyApp::PlayHunterShotFx(NetworkObjID attackerObj, GameObject* target)
+{
+	mEffects.PlayAttached(EffectId::RifleMuzzle, attackerObj);
+
+	if (target != nullptr)
+		mPendingHunterImpactTargets[attackerObj] = target->GetNetworkObjNumber();
+}
+
+void DummyApp::PlayHunterImpactFx(GameObject* target, const XMFLOAT4X4& weaponWorld)
+{
+	if (target == nullptr || (mDarknessEnabled && !isInTeamVision(target))) return;
+
+	const auto& muzzle = VfxDefinitions::Effects[static_cast<std::size_t>(EffectId::RifleMuzzle)];
+	XMVECTOR muzzleW = XMVector3TransformCoord(
+		XMLoadFloat3(&muzzle.attachmentOffset), XMLoadFloat4x4(&weaponWorld));
+
+	BoundingBox box = target->GetBoundingBox();
+	XMFLOAT4X4 targetWorld = target->GetWorld();
+	XMMATRIX world = XMLoadFloat4x4(&targetWorld);
+	XMVECTOR determinant;
+	XMMATRIX inverseWorld = XMMatrixInverse(&determinant, world);
+	if (std::abs(XMVectorGetX(determinant)) <= 1e-8f) return;
+
+	XMVECTOR origin = XMVector3TransformCoord(muzzleW, inverseWorld);
+	XMVECTOR toCenter = XMLoadFloat3(&box.Center) - origin;
+	if (XMVectorGetX(XMVector3LengthSq(toCenter)) <= 1e-6f) return;
+
+	XMVECTOR direction = XMVector3Normalize(toCenter);
+	float hitDistance = 0.0f;
+	if (!box.Intersects(origin, direction, hitDistance) || hitDistance <= 0.0f) return;
+
+	XMVECTOR hitW = XMVector3TransformCoord(origin + direction * hitDistance, world);
+	XMVECTOR outward = XMVector3Normalize(muzzleW - hitW);
+
+	XMFLOAT3 hitPos;
+	XMStoreFloat3(&hitPos, hitW + outward * 2.0f);
+	mEffects.PlayAt(EffectId::RifleImpact, hitPos);
+}
+
+void DummyApp::UpdateHunterBurstFx(float now)
+{
+	for (auto it = mHunterBurstFx.begin(); it != mHunterBurstFx.end(); )
+	{
+		Player* hunter = dynamic_cast<Player*>(FindNetworkObject(it->first));
+		if (hunter == nullptr || hunter->GetCurrentHP() <= 0 ||
+			hunter->GetFollowerKey() == FollowerKeyInput::Move)
+		{
+			it = mHunterBurstFx.erase(it);
+			continue;
+		}
+
+		HunterBurstFx& burst = it->second;
+		if (now < burst.nextShotTime) {
+			++it;
+			continue;
+		}
+
+		if (burst.shotsLeft == 0)
+		{
+			if (!hunter->PlayRifleUpperState(StateId::RifleLower, HunterLowerTime))
+				hunter->ChangeUpperState(new IdleAttackPlayerState);
+
+			it = mHunterBurstFx.erase(it);
+			continue;
+		}
+
+		GameObject* target = FindNetworkObject(burst.targetObj);
+		if (target != nullptr && target->GetCurrentHP() <= 0) target = nullptr;
+
+		if (burst.shotsLeft == 3)
+		{
+			if (target != nullptr)
+				hunter->FaceTarget(target->GetPosition());
+
+			hunter->PlayRifleUpperState(StateId::RifleFire);
+		}
+
+		PlayHunterShotFx(it->first, target);
+
+		if (--burst.shotsLeft == 0 && !burst.queuedTargets.empty())
+		{
+			burst.targetObj = burst.queuedTargets.front();
+			burst.queuedTargets.pop_front();
+			burst.shotsLeft = 3;
+		}
+
+		burst.nextShotTime = now + ((burst.shotsLeft == 0) ? HunterAimHoldTime : HunterBurstFxInterval);
+		++it;
 	}
 }
 
@@ -4079,6 +4497,11 @@ void DummyApp::OnObjDead(const SCObjDead* p)
 	auto& objectLayer =	mGameObjectLayer[(int)GameObjectLayer::Object];
 
 	objectLayer.erase(std::remove(objectLayer.begin(), objectLayer.end(), deadObject), objectLayer.end());
+
+	if (deadObject->GetObjType() == ObjectsType::BUILDING)
+	{
+		BuildStaticColliders();
+	}
 
 	//mTeamObjects.erase(std::remove(mTeamObjects.begin(), mTeamObjects.end(), deadObject), mTeamObjects.end());
 
@@ -4385,17 +4808,17 @@ Player* DummyApp::CreateHunterAt(int ownerPlayer, NetworkObjID objNumber, const 
 {
 	XMFLOAT3 spawnPos = { pos.x, mTerrain.GetHeight(pos.x,pos.z), pos.z };
 	
-	Weapon* bowGameObject = new Weapon("bow", ObjectsType::WEAPON, XMMatrixIdentity(), XMMatrixIdentity());
-	bowGameObject->SetCBIndex(objCBIndex);
-	bowGameObject->SetMesh(mMeshes["Bow"]);
-	bowGameObject->SetMaterial(mMaterials["bow"].get());
-	bowGameObject->AddSubmesh(bowGameObject->GetMesh()->GetSubmesh("bow"));
-	bowGameObject->SetBoundingBox(XMFLOAT3(0.0f, 0.0f, 60.0f), XMFLOAT3(1.0f, 8.0f, 65.0f));
-	mPendingBoundingBuilds.push_back({ bowGameObject, BoundingShape::Box, 16 });
+	Weapon* rifleGameObject = new Weapon("rifle", ObjectsType::WEAPON, XMMatrixIdentity(), XMMatrixIdentity());
+	rifleGameObject->SetCBIndex(objCBIndex);
+	rifleGameObject->SetMesh(mMeshes["Rifle"]);
+	rifleGameObject->SetMaterial(mMaterials["rifle"].get());
+	rifleGameObject->AddSubmesh(rifleGameObject->GetMesh()->GetSubmesh("rifle"));
+	rifleGameObject->SetBoundingBox(XMFLOAT3(0.0f, 0.0f, 60.0f), XMFLOAT3(52.0f, 6.0f, 19.0f));
+	mPendingBoundingBuilds.push_back({ rifleGameObject, BoundingShape::Box, 16 });
 
-	mRenderLayer[(int)RenderLayer::Opaque].push_back(bowGameObject);
-	mGameObjectLayer[(int)GameObjectLayer::Environment].push_back(bowGameObject);
-	mAllGameObjects.push_back(bowGameObject);
+	mRenderLayer[(int)RenderLayer::Opaque].push_back(rifleGameObject);
+	mGameObjectLayer[(int)GameObjectLayer::Environment].push_back(rifleGameObject);
+	mAllGameObjects.push_back(rifleGameObject);
 
 
 
@@ -4403,7 +4826,7 @@ Player* DummyApp::CreateHunterAt(int ownerPlayer, NetworkObjID objNumber, const 
 	playerGameObject2->SetMaxHP(GetDefaultMaxHp(ObjType::Hunter));
 	playerGameObject2->SetCBIndex(2, objCBIndex, skinnedCBIndex);
 	playerGameObject2->SetMesh(mMeshes["Hunter"]);
-	playerGameObject2->SetMaterials(2, { mMaterials["hunter"].get(),  mMaterials["hunter"].get() });
+	playerGameObject2->SetMaterials(2, { mMaterials["vanguard"].get(),  mMaterials["vanguard"].get() });
 	playerGameObject2->AddSubmesh(playerGameObject2->GetMesh()->mSubmeshes[0]);
 	playerGameObject2->AddSubmesh(playerGameObject2->GetMesh()->mSubmeshes[1]);
 	playerGameObject2->SetBoundingBox(XMFLOAT3(0.0f, 85.0f, 0.0f), XMFLOAT3(40.0f, 85.0f, 40.0f));
@@ -4416,9 +4839,18 @@ Player* DummyApp::CreateHunterAt(int ownerPlayer, NetworkObjID objNumber, const 
 	//mTeamObjects.push_back(playerGameObject2);
 	RegisterVisionObject(playerGameObject2, ownerPlayer);
 
-	playerGameObject2->SetWeapon(bowGameObject);
-	bowGameObject->SetOwner(playerGameObject2);
+	playerGameObject2->SetWeapon(rifleGameObject);
+	rifleGameObject->SetOwner(playerGameObject2);
 
+	const float riflePitch = -10.0f;
+	const float rifleYaw = 90.0f;
+	const float rifleRoll = 0.0f;
+	const XMFLOAT3 rifleOffset(4.2434f, 13.7830f, -0.5160f);
+
+	playerGameObject2->SetWeaponOffset(XMMatrixRotationRollPitchYaw(
+			XMConvertToRadians(riflePitch),
+			XMConvertToRadians(rifleYaw),
+			XMConvertToRadians(rifleRoll)) * XMMatrixTranslation(rifleOffset.x, rifleOffset.y, rifleOffset.z));
 
 
 	if (mDebugMode) std::cout << "[Debug] Summoned Hunter at (" << spawnPos.x << ", " << spawnPos.z << ")" << std::endl;
@@ -4687,6 +5119,36 @@ void DummyApp::OnMoveObjResult(const SCMoveObjResult* p)
 	float destY = mTerrain.GetHeight(p->destination.x, p->destination.z);
 	XMFLOAT3 serverDest(p->destination.x, destY, p->destination.z);
 
+	if (p->speed <= 0.0f)
+	{
+		float currentY =
+			mTerrain.GetHeight(
+				p->currentPos.x,
+				p->currentPos.z);
+
+		XMFLOAT3 stopPosition(
+			p->currentPos.x,
+			currentY,
+			p->currentPos.z);
+
+		unit->ClearPath();
+		unit->SetPosition(stopPosition);
+		unit->SetDestination(stopPosition);
+		unit->SetFinalDestination(stopPosition);
+		unit->SetVelocity(
+			XMFLOAT3(0.0f, 0.0f, 0.0f));
+
+		unit->ResetKeyInput();
+		unit->SetFollowerKeyInput(
+			FollowerKeyInput::None);
+
+		if (unit->GetLowerStateId() != StateId::Idle)
+			unit->ChangeLowerState(
+				new IdlePlayerState);
+
+		return;
+	}
+
 	//--- 내 유닛: 이미 A*로 이동 중 (예측). 서버가 목적지를
 	//    보정했을 때만 서버 확정 목적지로 갈아탄다.
 	if (p->ownerPlayer == mMyPlayerNumber)
@@ -4727,8 +5189,7 @@ void DummyApp::OnMoveObjResult(const SCMoveObjResult* p)
 void DummyApp::OnMoveMultiResult(const SCMoveMultiResult* p)
 {
 	//--- 내 유닛 묶음: 예측 신뢰, 개별 보정은 위치동기화가 처리
-	if (p->ownerPlayer == mMyPlayerNumber)
-		return;
+	if (p->ownerPlayer == mMyPlayerNumber) return;
 
 	//--- 상대 유닛: 기존 로직 그대로
 	int count = (p->objCount < MAX_MULTI_MOVE) ? p->objCount : MAX_MULTI_MOVE;

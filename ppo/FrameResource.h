@@ -7,6 +7,14 @@
 static const int MaxFogUnits = 64;
 static const int MaxPickingCircles = 128;
 
+constexpr UINT MaxHudQuads = 3072;
+
+struct HudQuad
+{
+    DirectX::XMFLOAT4 RectNdc;
+    DirectX::XMFLOAT4 TintAndTexture;
+};
+
 struct DarknessUnit
 {
     DirectX::XMFLOAT4 CenterPosRadius;
@@ -196,6 +204,7 @@ public:
     std::unique_ptr<UploadBuffer<PickingCircleConstants>> PickingCircleCB;
     std::unique_ptr<UploadBuffer<DarknessConstants>> DarknessCB;
 
+    std::unique_ptr<UploadBuffer<HudQuad>> HudQuads;
 
     std::unique_ptr<UploadBuffer<MaterialData>> MaterialBuffer = nullptr;
 
